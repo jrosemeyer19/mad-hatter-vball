@@ -45,6 +45,10 @@ CREATE TABLE players (
     -- earned and stay in the standings, but are not eligible for a payout and
     -- are dropped from the teams of any match still unplayed. One-way.
     is_withdrawn BOOLEAN DEFAULT FALSE,
+    -- Round the director wants this player to sit out (late arrival, a
+    -- mid-event errand). NULL means automatic. Honoured when the round exists
+    -- and has a bye slot, otherwise dropped with a warning at start.
+    preferred_bye_round INTEGER,
     total_points INTEGER DEFAULT 0,
     matches_played INTEGER DEFAULT 0,
     -- Points scored minus points allowed, the tiebreaker on the leaderboard.

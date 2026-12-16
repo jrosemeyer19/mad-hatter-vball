@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
 import axios from 'axios';
+import ByeRoundsEditor, { initialByePins, byePinsPayload } from './tournament/ByeRoundsEditor';
 
 function TournamentSetup({ isEditing = false }) {
   const { id } = useParams(); // For editing existing tournaments
@@ -45,7 +46,10 @@ function TournamentSetup({ isEditing = false }) {
   const [error, setError] = useState('');
   const [tournamentId, setTournamentId] = useState(isEditing ? id : null);
   const [showStartModal, setShowStartModal] = useState(false);
-  const [finalByePlayerName, setFinalByePlayerName] = useState('');
+  const [startByePins, setStartByePins] = useState({});
+  // Round count for the current roster, so the bye round picker offers real
+  // rounds. Null until known (or when the roster is too small to say).
+  const [roundCount, setRoundCount] = useState(null);
   const [courtOnePlayerId, setCourtOnePlayerId] = useState('');
   const [editingPlayerId, setEditingPlayerId] = useState(null);
   const [editedPlayer, setEditedPlayer] = useState({});
@@ -112,6 +116,21 @@ function TournamentSetup({ isEditing = false }) {
     fetchRosterSources();
     return () => { cancelled = true; };
   }, [step, tournamentId]);
+
+  useEffect(() => {
+    if (step !== 2 || !tournamentId || players.length === 0) return;
+
+    let cancelled = false;
+    axios.get(`/api/tournaments/${tournamentId}/structure-preview`)
+      .then(response => {
+        if (!cancelled) setRoundCount(response.data.available ? response.data.rounds : null);
+      })
+      .catch(() => {
+        // Only guidance: the picker falls back to a generic range
+        if (!cancelled) setRoundCount(null);
+      });
+    return () => { cancelled = true; };
+  }, [step, tournamentId, players.length]);
 
   const copyRoster = async () => {
     if (!selectedSource) return;
@@ -357,7 +376,8 @@ function TournamentSetup({ isEditing = false }) {
       name: player.name,
       gender: player.gender,
       skillLevel: player.skill_level,
-      isSetter: player.is_setter
+      isSetter: player.is_setter,
+      preferredByeRound: player.preferred_bye_round ?? null
     });
   };
 
@@ -373,7 +393,14 @@ function TournamentSetup({ isEditing = false }) {
       // Update local state
       setPlayers(players.map(p =>
         p.id === playerId
-          ? { ...p, name: editedPlayer.name, gender: editedPlayer.gender, skill_level: editedPlayer.skillLevel, is_setter: editedPlayer.isSetter }
+          ? {
+              ...p,
+              name: editedPlayer.name,
+              gender: editedPlayer.gender,
+              skill_level: editedPlayer.skillLevel,
+              is_setter: editedPlayer.isSetter,
+              preferred_bye_round: editedPlayer.preferredByeRound
+            }
           : p
       ));
 
@@ -383,6 +410,13 @@ function TournamentSetup({ isEditing = false }) {
     } catch (error) {
       setError(error.response?.data?.message || 'Failed to update player');
     }
+  };
+
+  // Round numbers for the bye picker: the real count when the preview knows
+  // it, and always the current choice so a stale one stays visible
+  const byeRoundChoices = (current) => {
+    const count = Math.max(roundCount || 6, current || 0);
+    return Array.from({ length: count }, (_, i) => i + 1);
   };
 
   const handleEditPlayerChange = (field, value) => {
@@ -441,9 +475,10 @@ function TournamentSetup({ isEditing = false }) {
     }
 
     // Create CSV content
-    const headers = 'name,gender,skill_level,is_setter\n';
+    // preferred_bye_round is blank for automatic
+    const headers = 'name,gender,skill_level,is_setter,preferred_bye_round\n';
     const rows = players.map(player =>
-      `${player.name},${player.gender},${player.skill_level},${player.is_setter}`
+      `${player.name},${player.gender},${player.skill_level},${player.is_setter},${player.preferred_bye_round ?? ''}`
     ).join('\n');
     const csvContent = headers + rows;
 
@@ -471,8 +506,10 @@ function TournamentSetup({ isEditing = false }) {
 
         // Validate header
         const header = lines[0].toLowerCase().trim();
-        if (header !== 'name,gender,skill_level,is_setter') {
-          setError('Invalid CSV format. Expected headers: name,gender,skill_level,is_setter');
+        // The bye round column is optional so files exported before it existed still load
+        const hasByeRound = header === 'name,gender,skill_level,is_setter,preferred_bye_round';
+        if (header !== 'name,gender,skill_level,is_setter' && !hasByeRound) {
+          setError('Invalid CSV format. Expected headers: name,gender,skill_level,is_setter (optionally followed by preferred_bye_round)');
           return;
         }
 
@@ -482,7 +519,7 @@ function TournamentSetup({ isEditing = false }) {
           const line = lines[i].trim();
           if (!line) continue; // Skip empty lines
 
-          const [name, gender, skillLevel, isSetter] = line.split(',').map(s => s.trim());
+          const [name, gender, skillLevel, isSetter, byeRound = ''] = line.split(',').map(s => s.trim());
 
           // Validate data
           if (!name || !gender || !skillLevel) {
@@ -505,11 +542,17 @@ function TournamentSetup({ isEditing = false }) {
             return;
           }
 
+          if (hasByeRound && byeRound !== '' && !/^[1-9][0-9]?$/.test(byeRound)) {
+            setError(`Invalid preferred_bye_round on line ${i + 1}: ${byeRound}. Must be blank (automatic) or a round number`);
+            return;
+          }
+
           playersToImport.push({
             name: name,
             gender: gender.toLowerCase(),
             skillLevel: skillLevel.toUpperCase(),
-            isSetter: isSetter.toLowerCase() === 'true'
+            isSetter: isSetter.toLowerCase() === 'true',
+            preferredByeRound: hasByeRound && byeRound !== '' ? Number(byeRound) : null
           });
         }
 
@@ -546,6 +589,7 @@ function TournamentSetup({ isEditing = false }) {
       setError(`Need at least ${tournamentData.minPlayersPerTeam * 2} players to start tournament`);
       return;
     }
+    setStartByePins(initialByePins(players));
     setShowStartModal(true);
   };
 
@@ -553,13 +597,15 @@ function TournamentSetup({ isEditing = false }) {
     setLoading(true);
     setShowStartModal(false);
     try {
-      await axios.post(`/api/tournaments/${tournamentId}/start`, {
-        finalByePlayerName: finalByePlayerName || null,
+      const response = await axios.post(`/api/tournaments/${tournamentId}/start`, {
+        byePins: byePinsPayload(players, startByePins),
         courtOnePlayerId: courtOnePlayerId || null
       });
-      setFinalByePlayerName(''); // Reset selection
       setCourtOnePlayerId('');
-      navigate(`/tournament/${tournamentId}`);
+      // Shown on the tournament page, where the director lands next
+      navigate(`/tournament/${tournamentId}`, {
+        state: { byeWarnings: response.data.byeWarnings || [] }
+      });
     } catch (error) {
       setError(error.response?.data?.message || 'Failed to start tournament');
       setLoading(false);
@@ -568,7 +614,6 @@ function TournamentSetup({ isEditing = false }) {
 
   const cancelStart = () => {
     setShowStartModal(false);
-    setFinalByePlayerName('');
     setCourtOnePlayerId('');
   };
 
@@ -899,7 +944,7 @@ function TournamentSetup({ isEditing = false }) {
         <div className="card" style={{ backgroundColor: '#f0fff0', border: '2px solid #27ae60' }}>
           <h3>Import Players from CSV</h3>
           <p style={{ fontSize: '0.9rem', color: '#666', marginBottom: '1rem' }}>
-            Upload a CSV file with player data. Format: name,gender,skill_level,is_setter
+            Upload a CSV file with player data. Format: name,gender,skill_level,is_setter (optionally ,preferred_bye_round — blank for automatic)
           </p>
 
           <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1033,6 +1078,7 @@ function TournamentSetup({ isEditing = false }) {
                   >
                     Setter {sortBy === 'setter' && (sortDirection === 'asc' ? '↑' : '↓')}
                   </th>
+                  <th title="Round this player sits out. Auto unless chosen.">Bye</th>
                   <th>Action</th>
                 </tr>
               </thead>
@@ -1083,6 +1129,22 @@ function TournamentSetup({ isEditing = false }) {
                           </select>
                         </td>
                         <td>
+                          <select
+                            aria-label="Bye round"
+                            value={editedPlayer.preferredByeRound ?? ''}
+                            onChange={(e) => handleEditPlayerChange(
+                              'preferredByeRound',
+                              e.target.value === '' ? null : Number(e.target.value)
+                            )}
+                            style={{ width: '100%', padding: '0.25rem' }}
+                          >
+                            <option value="">Auto</option>
+                            {byeRoundChoices(editedPlayer.preferredByeRound).map(n => (
+                              <option key={n} value={n}>Round {n}</option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>
                           <div style={{ display: 'flex', gap: '0.25rem' }}>
                             <button
                               className="btn btn-success"
@@ -1108,6 +1170,9 @@ function TournamentSetup({ isEditing = false }) {
                         <td>{player.gender}</td>
                         <td>{player.skill_level}</td>
                         <td>{player.is_setter ? 'Yes' : 'No'}</td>
+                        <td style={{ color: player.preferred_bye_round != null ? 'inherit' : '#999' }}>
+                          {player.preferred_bye_round != null ? `R${player.preferred_bye_round}` : 'Auto'}
+                        </td>
                         <td>
                           <div style={{ display: 'flex', gap: '0.25rem' }}>
                             <button
@@ -1187,32 +1252,12 @@ function TournamentSetup({ isEditing = false }) {
             </p>
 
             <div style={{ marginBottom: '1.5rem' }}>
-              <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold' }}>
-                Final Round Bye Player (Optional)
-              </label>
-              <select
-                value={finalByePlayerName}
-                onChange={(e) => setFinalByePlayerName(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '0.5rem',
-                  border: '1px solid #ddd',
-                  borderRadius: '4px',
-                  fontSize: '1rem'
-                }}
-              >
-                <option value="">No preference (automatic assignment)</option>
-                {players
-                  .sort((a, b) => a.name.localeCompare(b.name))
-                  .map(player => (
-                    <option key={player.id} value={player.name}>
-                      {player.name} ({player.gender}, {player.skill_level})
-                    </option>
-                  ))}
-              </select>
-              <div style={{ fontSize: '0.85rem', color: '#666', marginTop: '0.25rem' }}>
-                Select a player to guarantee they get a bye in the final round
-              </div>
+              <ByeRoundsEditor
+                tournamentId={tournamentId}
+                players={players}
+                pins={startByePins}
+                onChange={setStartByePins}
+              />
             </div>
 
             <div style={{ marginBottom: '1.5rem' }}>

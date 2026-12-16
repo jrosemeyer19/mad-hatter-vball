@@ -111,6 +111,12 @@ Recent commits have focused heavily on improving team balance fairness.
 - Rosters are per-tournament; `POST /api/tournaments/:id/players/copy` brings one forward from
   another tournament the user manages. Dedupes case-insensitively against the target, so it is safe
   to re-run. Sources are restricted to manageable tournaments because skill ratings are director-only
+- Chosen bye rounds: `players.preferred_bye_round` (NULL = automatic), set in the roster edit row or
+  the start/re-generate dialogs (`byePins` in the body, saved before generating). `resolveByePins`
+  drops pins that can't fit (no byes, round past the end, round's slots taken; earliest-added player
+  wins) and the scheduler treats the rest as hard. Male/setter shortfalls and a pin dropped to keep
+  match counts valid come back as `byeWarnings`, never a refusal. Hidden from anonymous responses.
+  `GET /:id/structure-preview` gives the round count and bye slots. Test: `node test-team-generator.js --bye-pins`
 - Passwords: min 9 chars, 3 of 4 character classes. Enforced by `backend/utils/passwordPolicy.js`;
   `frontend/src/utils/passwordPolicy.js` mirrors it for live form feedback and must stay in sync
 - Tokens carry a `pwc` claim holding the `users.password_changed_at` they were signed against, so

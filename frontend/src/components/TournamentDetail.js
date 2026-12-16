@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import { useParams, useNavigate, useLocation, Link } from 'react-router-dom';
 import axios from 'axios';
 import { getScorerId } from '../utils/scorerId';
 
@@ -13,6 +13,7 @@ import PlayerScheduleModal from './tournament/PlayerScheduleModal';
 import { buildPlayerSchedule } from './tournament/playerSchedule';
 import MyMatchPanel from './tournament/MyMatchPanel';
 import RoundStatus from './tournament/RoundStatus';
+import ByeRoundsEditor, { initialByePins, byePinsPayload } from './tournament/ByeRoundsEditor';
 import { currentRoundNumber, openRounds } from './tournament/roundProgress';
 import { loadMyPlayerId, saveMyPlayer } from '../utils/myPlayer';
 
@@ -41,6 +42,7 @@ function formatRelative(from, now) {
 function TournamentDetail({ user }) {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const [tournament, setTournament] = useState(null);
   const [players, setPlayers] = useState([]);
@@ -49,6 +51,10 @@ function TournamentDetail({ user }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  // Chosen bye rounds the generator couldn't fully honour. Handed over by the
+  // setup screen after a start, or set after a re-generate. Stays until
+  // dismissed: the director needs to read it, not catch it before it fades.
+  const [byeWarnings, setByeWarnings] = useState(() => location.state?.byeWarnings || []);
 
   const [scoreInputs, setScoreInputs] = useState({});
   const [editingMatch, setEditingMatch] = useState(null);
@@ -71,13 +77,22 @@ function TournamentDetail({ user }) {
   // poll racing the refetch after someone submits, can come back out of order;
   // anything that is no longer the latest is discarded rather than written.
   const fetchSeq = useRef(0);
-  const [finalByePlayerName, setFinalByePlayerName] = useState('');
+  const [byePins, setByePins] = useState({});
   const [courtOnePlayerId, setCourtOnePlayerId] = useState('');
 
   useEffect(() => {
     fetchTournamentData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  // The start warnings arrive in history state, which survives a reload; drop
+  // it once read so a refresh doesn't bring them back after a dismiss.
+  useEffect(() => {
+    if (location.state?.byeWarnings) {
+      navigate(location.pathname, { replace: true, state: null });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // background:true is a poll rather than something the user asked for, so a
   // failure stays silent and leaves the last good data on screen. Gym wifi
@@ -391,11 +406,11 @@ function TournamentDetail({ user }) {
     try {
       setLoading(true);
       setShowRegenerateModal(false);
-      await axios.post(`/api/tournaments/${id}/regenerate`, {
-        finalByePlayerName: finalByePlayerName || null,
+      const response = await axios.post(`/api/tournaments/${id}/regenerate`, {
+        byePins: byePinsPayload(players, byePins),
         courtOnePlayerId: courtOnePlayerId || null
       });
-      setFinalByePlayerName('');
+      setByeWarnings(response.data.byeWarnings || []);
       await fetchTournamentData();
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to regenerate teams');
@@ -558,6 +573,7 @@ function TournamentDetail({ user }) {
                   setCourtOnePlayerId(
                     tournament.court_one_player_id != null ? String(tournament.court_one_player_id) : ''
                   );
+                  setByePins(initialByePins(players));
                   setShowRegenerateModal(true);
                 }}
                 disabled={loading}
@@ -580,6 +596,17 @@ function TournamentDetail({ user }) {
 
         {notice && <div className="success-message">{notice}</div>}
         {error && <div className="error-message">{error}</div>}
+        {byeWarnings.length > 0 && tournament.can_manage && (
+          <div className="warn-message">
+            <strong>Bye rounds:</strong>
+            <ul style={{ margin: '0.25rem 0 0.5rem 1.1rem' }}>
+              {byeWarnings.map(w => <li key={w}>{w}</li>)}
+            </ul>
+            <button className="btn btn-secondary btn-sm" onClick={() => setByeWarnings([])}>
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {tournament.status === 'in_progress' && progress.total > 0 && (
           <div className="mb-1">
@@ -787,28 +814,12 @@ function TournamentDetail({ user }) {
               </ul>
             </div>
 
-            <div className="form-group">
-              <label className="field-label" htmlFor="final-bye">
-                Final round bye (optional)
-              </label>
-              <select
-                id="final-bye"
-                value={finalByePlayerName}
-                onChange={e => setFinalByePlayerName(e.target.value)}
-              >
-                <option value="">No preference — assign automatically</option>
-                {[...players]
-                  .sort((a, b) => a.name.localeCompare(b.name))
-                  .map(player => (
-                    <option key={player.id} value={player.name}>
-                      {player.name} ({player.gender}, {player.skill_level})
-                    </option>
-                  ))}
-              </select>
-              <p className="field-hint">
-                Pick someone who needs to leave early and they are guaranteed the final-round bye.
-              </p>
-            </div>
+            <ByeRoundsEditor
+              tournamentId={id}
+              players={players}
+              pins={byePins}
+              onChange={setByePins}
+            />
 
             <div className="form-group">
               <label className="field-label" htmlFor="court-one-player">
@@ -839,7 +850,6 @@ function TournamentDetail({ user }) {
                 className="btn btn-secondary"
                 onClick={() => {
                   setShowRegenerateModal(false);
-                  setFinalByePlayerName('');
                 }}
               >
                 Cancel

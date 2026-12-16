@@ -8,7 +8,14 @@ const {
 } = require('../middleware/tournamentAccess');
 const { rebalanceUnplayedMatches } = require('../utils/rosterRebalance');
 const { fetchStandings, calculatePayouts } = require('../utils/standings');
-const { generateTeams, generateAllRounds, balancePlayerMatches, calculateMatchBalance } = require('../utils/teamGenerator');
+const {
+  generateTeams,
+  generateAllRounds,
+  balancePlayerMatches,
+  calculateMatchBalance,
+  calculateOptimalStructure,
+  resolveByePins
+} = require('../utils/teamGenerator');
 
 const router = express.Router();
 
@@ -32,6 +39,74 @@ router.param('matchId', requireNumericParam('matchId', 'match id'));
 function withoutFinancials(tournament) {
   const { entry_fee, director_cost, ...rest } = tournament;
   return rest;
+}
+
+// A chosen bye round is the director's planning note, not something players
+// need, so it is left out of responses for anyone who can't manage the event.
+function withoutByePreference(player) {
+  const { preferred_bye_round, ...rest } = player;
+  return rest;
+}
+
+// Chosen bye rounds arrive as null/'' (automatic) or a round number. The upper
+// bound is only a sanity limit: whether the round exists is decided at start,
+// when the real round count is known.
+const MAX_BYE_ROUND = 20;
+function parseByeRound(raw) {
+  if (raw === undefined || raw === null || raw === '' || raw === 'auto') return { value: null };
+  const round = Number(raw);
+  if (!Number.isInteger(round) || round < 1 || round > MAX_BYE_ROUND) {
+    return { error: `Bye round must be automatic or a round number from 1 to ${MAX_BYE_ROUND}` };
+  }
+  return { value: round };
+}
+
+// byePins from the start/regenerate dialogs: { [playerId]: round | null }.
+// Checked against the roster before any transaction opens.
+function parseByePins(raw, players) {
+  if (raw === undefined || raw === null) return { pins: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { error: 'byePins must be an object of player id to round' };
+
+  const pins = new Map();
+  for (const [key, value] of Object.entries(raw)) {
+    const playerId = Number(key);
+    if (!players.some(p => p.id === playerId)) {
+      return { error: 'A bye round was given for a player not on this tournament\'s roster' };
+    }
+    const parsed = parseByeRound(value);
+    if (parsed.error) return { error: parsed.error };
+    pins.set(playerId, parsed.value);
+  }
+  return { pins };
+}
+
+// Save the dialog's bye rounds and apply them to the in-memory roster the
+// generator is about to use.
+async function applyByePins(client, tournamentId, players, pins) {
+  if (!pins) return;
+  for (const [playerId, round] of pins) {
+    await client.query(
+      'UPDATE players SET preferred_bye_round = $1 WHERE id = $2 AND tournament_id = $3',
+      [round, playerId, tournamentId]
+    );
+    const player = players.find(p => p.id === playerId);
+    if (player) player.preferred_bye_round = round;
+  }
+}
+
+// Run fn with the generator's console chatter suppressed. The structure search
+// logs every option it tries, which is fine for a start but noise for a preview
+// the setup screen asks for every time the roster changes.
+function quietly(fn) {
+  const { log, warn } = console;
+  console.log = () => {};
+  console.warn = () => {};
+  try {
+    return fn();
+  } finally {
+    console.log = log;
+    console.warn = warn;
+  }
 }
 
 // Get all tournaments (public - shows active tournaments)
@@ -299,7 +374,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
         can_manage: canManageTournament(tournament, req.user),
         can_toggle_sharing: canToggleSharing(tournament, req.user)
       },
-      players: playersResult.rows,
+      players: canManageTournament(tournament, req.user)
+        ? playersResult.rows
+        : playersResult.rows.map(withoutByePreference),
       rounds: roundsResult.rows,
       matches
     });
@@ -436,6 +513,11 @@ router.post('/:id/players', authenticateToken, requireTournamentManager, async (
     if (!['AA', 'A', 'BB', 'B'].includes(skillLevel)) {
       return res.status(400).json({ message: 'Skill level must be AA, A, BB, or B' });
     }
+
+    const byeRound = parseByeRound(req.body.preferredByeRound);
+    if (byeRound.error) {
+      return res.status(400).json({ message: byeRound.error });
+    }
     
     // Check tournament exists and is in setup
     const tournamentCheck = await pool.query(
@@ -451,10 +533,10 @@ router.post('/:id/players', authenticateToken, requireTournamentManager, async (
     }
     
     const result = await pool.query(`
-      INSERT INTO players (tournament_id, name, gender, skill_level, is_setter)
-      VALUES ($1, $2, $3, $4, $5)
+      INSERT INTO players (tournament_id, name, gender, skill_level, is_setter, preferred_bye_round)
+      VALUES ($1, $2, $3, $4, $5, $6)
       RETURNING *
-    `, [id, name, gender, skillLevel, isSetter]);
+    `, [id, name, gender, skillLevel, isSetter, byeRound.value]);
     
     res.status(201).json(result.rows[0]);
   } catch (error) {
@@ -481,6 +563,14 @@ router.put('/:id/players/:playerId', authenticateToken, requireTournamentManager
       return res.status(400).json({ message: 'Skill level must be AA, A, BB, or B' });
     }
 
+    // Left alone when the request doesn't mention it, so an older client
+    // saving a name change can't wipe a chosen bye round
+    const byeRoundGiven = Object.prototype.hasOwnProperty.call(req.body, 'preferredByeRound');
+    const byeRound = parseByeRound(req.body.preferredByeRound);
+    if (byeRound.error) {
+      return res.status(400).json({ message: byeRound.error });
+    }
+
     // Check tournament exists and is in setup
     const tournamentCheck = await pool.query(
       'SELECT status FROM tournaments WHERE id = $1', [id]
@@ -497,10 +587,11 @@ router.put('/:id/players/:playerId', authenticateToken, requireTournamentManager
     // Update the player
     const result = await pool.query(`
       UPDATE players
-      SET name = $1, gender = $2, skill_level = $3, is_setter = $4
+      SET name = $1, gender = $2, skill_level = $3, is_setter = $4,
+          preferred_bye_round = CASE WHEN $7 THEN $8::int ELSE preferred_bye_round END
       WHERE id = $5 AND tournament_id = $6
       RETURNING *
-    `, [name, gender, skillLevel, isSetter, playerId, id]);
+    `, [name, gender, skillLevel, isSetter, playerId, id, byeRoundGiven, byeRound.value]);
 
     if (result.rows.length === 0) {
       return res.status(404).json({ message: 'Player not found' });
@@ -818,6 +909,69 @@ function resolveCourtOnePlayer(rawId, players) {
   return { id };
 }
 
+// How many rounds the current roster would produce and how many byes each has,
+// so the setup screen can offer real round numbers for a chosen bye round and
+// flag the ones that won't fit before the director presses Start.
+//
+// Optional ?byePins=<json> previews unsaved choices from the start dialog in
+// the same { playerId: round | null } shape /start accepts.
+router.get('/:id/structure-preview', authenticateToken, requireTournamentManager, async (req, res) => {
+  const { id } = req.params;
+  const tournament = req.tournament;
+
+  try {
+    const playersResult = await pool.query(
+      'SELECT * FROM players WHERE tournament_id = $1 ORDER BY id', [id]
+    );
+    const players = playersResult.rows;
+
+    if (req.query.byePins) {
+      let raw;
+      try {
+        raw = JSON.parse(req.query.byePins);
+      } catch (e) {
+        return res.status(400).json({ message: 'byePins must be JSON' });
+      }
+      const parsed = parseByePins(raw, players);
+      if (parsed.error) return res.status(400).json({ message: parsed.error });
+      for (const [playerId, round] of parsed.pins) {
+        players.find(p => p.id === playerId).preferred_bye_round = round;
+      }
+    }
+
+    if (players.length < tournament.min_players_per_team * 2) {
+      return res.json({ available: false, reason: 'Not enough players yet' });
+    }
+
+    const settings = {
+      courtsAvailable: tournament.courts_available,
+      minPlayersPerTeam: tournament.min_players_per_team,
+      matchesPerPlayer: tournament.matches_per_player,
+      allowSevenPlayerTeams: tournament.allow_seven_player_teams === true
+    };
+
+    let structure;
+    try {
+      structure = quietly(() => calculateOptimalStructure(players.length, settings));
+    } catch (error) {
+      return res.json({ available: false, reason: error.message });
+    }
+
+    const byeSlots = structure.flexibleRounds.map(round => players.length - round.playersPlaying);
+    const { warnings } = resolveByePins(players, structure.flexibleRounds);
+
+    res.json({
+      available: true,
+      rounds: structure.flexibleRounds.length,
+      byeSlots,
+      byeWarnings: warnings
+    });
+  } catch (error) {
+    console.error('Error previewing structure:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+});
+
 // Start tournament (generate all teams and rounds at once) - FIXED TO NOT PRE-COUNT MATCHES
 // FIXED VERSION of the Start Tournament Route
 // Replace the existing router.post('/:id/start', ...) route with this updated version
@@ -849,10 +1003,19 @@ router.post('/:id/start', authenticateToken, requireTournamentManager, async (re
     return res.status(400).json({ message: courtOne.error });
   }
 
+  const byePins = parseByePins(req.body.byePins, players);
+  if (byePins.error) {
+    return res.status(400).json({ message: byePins.error });
+  }
+
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
+
+    // Chosen bye rounds set in the dialog are saved with the roster, so a
+    // later regenerate starts from them
+    await applyByePins(client, id, players, byePins.pins);
 
     // Generate all rounds at once
     const settings = {
@@ -989,6 +1152,7 @@ router.post('/:id/start', authenticateToken, requireTournamentManager, async (re
     res.json({ 
       message: 'Tournament started successfully',
       roundsGenerated: allRounds.length,
+      byeWarnings: generationResult.byeWarnings || [],
       totalByePlayers: allRounds.reduce((sum, round) => sum + (round.totalByePlayers || 0), 0)
     });
   } catch (error) {
@@ -1370,10 +1534,19 @@ router.post('/:id/regenerate', authenticateToken, requireTournamentManager, asyn
     return res.status(400).json({ message: courtOne.error });
   }
 
+  const byePins = parseByePins(req.body.byePins, players);
+  if (byePins.error) {
+    return res.status(400).json({ message: byePins.error });
+  }
+
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
+
+    // Chosen bye rounds set in the dialog are saved with the roster, so a
+    // later regenerate starts from them
+    await applyByePins(client, id, players, byePins.pins);
 
     console.log(`\n=== Regenerating Tournament ${id} ===`);
 
@@ -1509,7 +1682,8 @@ router.post('/:id/regenerate', authenticateToken, requireTournamentManager, asyn
     
     res.json({ 
       message: 'Tournament teams regenerated successfully',
-      roundsGenerated: allRounds.length
+      roundsGenerated: allRounds.length,
+      byeWarnings: generationResult.byeWarnings || []
     });
   } catch (error) {
     await client.query('ROLLBACK');

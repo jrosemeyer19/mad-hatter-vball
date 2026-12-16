@@ -293,7 +293,10 @@ function generateAllRounds(players, settings) {
 
   const structure = calculateOptimalStructure(players.length, settings);
 
-  const byeSchedule = generateFlexibleByeSchedule(players, structure.flexibleRounds, settings.finalByePlayerName, structure.courtsUsed);
+  // Director-chosen bye rounds come from players.preferred_bye_round. Anything
+  // that can't be honoured is dropped with a warning, never a refusal to start.
+  const { pins, warnings: byeWarnings } = resolveByePins(players, structure.flexibleRounds, settings.finalByePlayerName);
+  const byeSchedule = scheduleByesWithPins(players, structure, pins, byeWarnings);
   
   const allRounds = [];
   
@@ -365,8 +368,124 @@ function generateAllRounds(players, settings) {
   // ENHANCED: Return both rounds and validation results
   return {
     rounds: allRounds,
-    validation: constraintValidation
+    validation: constraintValidation,
+    byeWarnings
   };
+}
+
+/**
+ * Turn each player's preferred_bye_round into a pin the bye scheduler must
+ * honour, dropping the ones that can't be, with a warning for each.
+ *
+ * Meant for one or two players who arrive late or step away mid-event. A pin
+ * is dropped (the player goes back to automatic) when the tournament has no
+ * byes at all, when the round doesn't exist, or when that round's bye slots
+ * are already taken by earlier-added players.
+ *
+ * finalByePlayerName is the older start option "Final Round Bye Player"; it
+ * reads as a pin to the last round for a player who has none of their own.
+ *
+ * Returns { pins: [{ player, roundIndex }], warnings: [string] }.
+ */
+function resolveByePins(players, flexibleRounds, finalByePlayerName = null) {
+  const warnings = [];
+  const totalRounds = flexibleRounds.length;
+
+  const requests = players
+    .filter(p => p.preferred_bye_round != null && !p.is_withdrawn)
+    .map(p => ({ player: p, round: Number(p.preferred_bye_round) }));
+
+  if (finalByePlayerName) {
+    const finalByePlayer = players.find(p => p.name === finalByePlayerName);
+    if (finalByePlayer && !requests.some(r => r.player.id === finalByePlayer.id)) {
+      requests.push({ player: finalByePlayer, round: totalRounds });
+    }
+  }
+
+  if (requests.length === 0) return { pins: [], warnings };
+
+  const byeSlots = flexibleRounds.map(round => players.length - round.playersPlaying);
+
+  if (byeSlots.every(slots => slots <= 0)) {
+    warnings.push(
+      `This tournament has no byes (everyone plays every round), so the chosen bye ` +
+      `round${requests.length === 1 ? ' was' : 's were'} ignored.`
+    );
+    return { pins: [], warnings };
+  }
+
+  // Roster order: the earliest-added player keeps a contested slot
+  requests.sort((a, b) => a.player.id - b.player.id);
+
+  const used = new Array(totalRounds).fill(0);
+  const pins = [];
+
+  requests.forEach(({ player, round }) => {
+    if (!Number.isInteger(round) || round < 1 || round > totalRounds) {
+      warnings.push(
+        `${player.name}'s bye round (${round}) is past the last round (${totalRounds}), ` +
+        `so their bye was assigned automatically.`
+      );
+      return;
+    }
+
+    const roundIndex = round - 1;
+    if (used[roundIndex] >= byeSlots[roundIndex]) {
+      warnings.push(
+        byeSlots[roundIndex] <= 0
+          ? `Round ${round} has no byes, so ${player.name}'s bye was assigned automatically.`
+          : `Round ${round} only has ${byeSlots[roundIndex]} bye spot(s) and they were taken, ` +
+            `so ${player.name}'s bye was assigned automatically.`
+      );
+      return;
+    }
+
+    used[roundIndex]++;
+    pins.push({ player, roundIndex });
+  });
+
+  return { pins, warnings };
+}
+
+/**
+ * Build the bye schedule, honouring the pins if at all possible.
+ *
+ * The scheduler throws if it cannot give everyone the same match count. With
+ * pins in play, a clash between a pin and that guarantee should cost the pin,
+ * not the whole start: try twice (the scheduler has random tie-breaks), then
+ * drop the most recently added pin and go again. With no pins this behaves as
+ * before and the error propagates.
+ */
+function scheduleByesWithPins(players, structure, pins, byeWarnings) {
+  let activePins = [...pins];
+
+  for (;;) {
+    const attempts = activePins.length > 0 ? 2 : 1;
+    let lastError = null;
+
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const roundWarnings = [];
+      try {
+        const schedule = generateFlexibleByeSchedule(
+          players, structure.flexibleRounds, activePins, structure.courtsUsed, roundWarnings
+        );
+        byeWarnings.push(...roundWarnings);
+        return schedule;
+      } catch (error) {
+        lastError = error;
+        console.warn(`⚠️  Bye schedule attempt failed with ${activePins.length} pin(s): ${error.message}`);
+      }
+    }
+
+    if (activePins.length === 0) throw lastError;
+
+    const dropped = activePins.reduce((latest, pin) => (pin.player.id > latest.player.id ? pin : latest));
+    activePins = activePins.filter(pin => pin !== dropped);
+    byeWarnings.push(
+      `Couldn't keep ${dropped.player.name} on bye in round ${dropped.roundIndex + 1} without ` +
+      `breaking everyone's match counts, so their bye was assigned automatically.`
+    );
+  }
 }
 
 function logTeammateRotationStats(players) {
@@ -1282,7 +1401,7 @@ function tryPlayerCentricSolution(totalPlayers, totalPlayerMatches, settings, ca
  * Replace the existing function in teamGenerator.js with this version
  */
 
-function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName = null, courtsUsed = 3) {
+function generateFlexibleByeSchedule(players, flexibleRounds, byePins = [], courtsUsed = 3, byeWarnings = []) {
   console.log(`\n=== Robust Match-Guaranteed Bye Schedule (Gender-Balanced) ===`);
 
   if (players.length === 37 && flexibleRounds.length === 4 &&
@@ -1299,17 +1418,20 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
   const totalPlayers = players.length;
   const totalRounds = flexibleRounds.length;
 
-  // Find the requested player for final bye if specified
-  let finalByePlayer = null;
-  if (finalByePlayerName) {
-    finalByePlayer = players.find(p => p.name === finalByePlayerName);
-    if (finalByePlayer) {
-      console.log(`\n🎯 Final round bye requested for: ${finalByePlayerName}`);
-    } else {
-      console.log(`\n⚠️ Player "${finalByePlayerName}" not found in player list. Ignoring final bye request.`);
-    }
-  }
-  
+  // Director-chosen bye rounds. resolveByePins has already dropped any that
+  // cannot fit, so every pin here names a real round with a bye slot for it.
+  const pinnedRoundById = new Map(byePins.map(pin => [pin.player.id, pin.roundIndex]));
+  byePins.forEach(pin => {
+    console.log(`\n📌 Bye pinned: ${pin.player.name} sits out round ${pin.roundIndex + 1}`);
+  });
+
+  // A player pinned to a later round must keep that round free, so for bye
+  // purposes they have one round fewer to play their matches in until then.
+  const futureByeReserved = (player, roundIndex) => {
+    const pinned = pinnedRoundById.get(player.id);
+    return pinned !== undefined && pinned > roundIndex ? 1 : 0;
+  };
+
   const totalPlayerMatches = flexibleRounds.reduce((sum, round) => sum + round.playersPlaying, 0);
   const matchesPerPlayer = totalPlayerMatches / totalPlayers;
   
@@ -1369,7 +1491,6 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
     const round = flexibleRounds[roundIndex];
     const playersNeeded = round.playersPlaying;
     const byesNeeded = totalPlayers - playersNeeded;
-    const isFinalRound = (roundIndex === totalRounds - 1);
 
     console.log(`\n--- Assigning Round ${roundIndex + 1}: ${playersNeeded} players needed, ${byesNeeded} on bye ---`);
 
@@ -1379,55 +1500,50 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
 
     console.log(`  Estimated teams this round: ${estimatedTeamsThisRound} (${courtsUsed} courts)`);
 
-    // Check if we should force a specific player to bye in the final round
-    let forcedByePlayer = null;
-    if (isFinalRound && finalByePlayer && byesNeeded > 0) {
-      const assignment = playerRoundAssignments[finalByePlayer.id];
-      const matchesNeeded = matchesPerPlayer - assignment.matchesAssigned;
-      const roundsAfterThis = totalRounds - roundIndex - 1; // Rounds remaining AFTER this one
-
-      // Manual override: Force the bye as requested by user
-      forcedByePlayer = finalByePlayer;
-
-      if (matchesNeeded > roundsAfterThis) {
-        console.log(`\n  🎯 Forcing ${finalByePlayer.name} to bye in final round`);
-        console.log(`  ⚠️  WARNING: ${finalByePlayer.name} still needs ${matchesNeeded} match(es) but only ${roundsAfterThis} round(s) remain after this`);
-        console.log(`  ⚠️  This player will not meet their match requirement (manual override)`);
-      } else {
-        console.log(`\n  🎯 Forcing ${finalByePlayer.name} to bye in final round (player has met match requirements)`);
-      }
-    }
+    // Players the director pinned to this round sit out first, whatever the
+    // balancing below would have preferred: they won't be on site.
+    const pinnedThisRound = byesNeeded > 0
+      ? byePins.filter(pin => pin.roundIndex === roundIndex).map(pin => pin.player)
+      : [];
+    const isFemaleSetter = p => p.gender === 'female' && p.is_setter;
+    const pinnedFemaleSetters = pinnedThisRound.filter(isFemaleSetter);
+    const pinnedOthers = pinnedThisRound.filter(p => !isFemaleSetter(p));
+    const pinnedIds = new Set(pinnedThisRound.map(p => p.id));
+    pinnedThisRound.forEach(p => console.log(`  📌 ${p.name} on bye this round (director's choice)`));
 
     const shouldUseExtra = roundIndex >= (totalRounds - extraRoundsNeeded);
     const optimalFemaleSetterByes = shouldUseExtra ? (minByesPerRound + 1) : minByesPerRound;
 
     console.log(`  Optimal female setter byes this round: ${optimalFemaleSetterByes} (${shouldUseExtra ? 'using extra' : 'using minimum'})`);
 
-    // Filter female setters for bye, excluding the forced bye player if they are a female setter
+    // Female setters the balancing may choose for a bye. Pinned ones are
+    // already going, and anyone pinned later must keep a round free for it.
     const femaleSettersCanGoOnByeList = femaleSetters.filter(fs => {
-      if (forcedByePlayer && fs.id === forcedByePlayer.id) return false; // Skip if already forced
+      if (pinnedIds.has(fs.id)) return false;
       const assignment = playerRoundAssignments[fs.id];
       const matchesNeeded = matchesPerPlayer - assignment.matchesAssigned;
-      const roundsLeft = totalRounds - roundIndex;
+      const roundsLeft = totalRounds - roundIndex - futureByeReserved(fs, roundIndex);
 
       return matchesNeeded < roundsLeft;
     });
 
     // ENHANCED: Calculate minimum setter byes needed to fit setters into teams
     // Goal: 1 setter per team (ideal), but if we have more setters than teams, some must get byes
-    const settersAvailable = totalFemaleSetters - (forcedByePlayer && forcedByePlayer.gender === 'female' && forcedByePlayer.is_setter ? 1 : 0);
+    const settersAvailable = totalFemaleSetters - pinnedFemaleSetters.length;
     const minSetterByesForTeamFit = Math.max(0, settersAvailable - estimatedTeamsThisRound);
 
     if (minSetterByesForTeamFit > 0) {
       console.log(`  ⚠️  ${settersAvailable} setters available but only ${estimatedTeamsThisRound} teams - need at least ${minSetterByesForTeamFit} setter bye(s)`);
     }
 
-    // Adjust female setter bye slots if forced player is a female setter
+    // Every pinned player takes one of this round's bye slots, so the setter
+    // byes chosen here have to fit in what is left.
     // FIXED: Ensure we give enough setter byes to fit remaining setters into teams (1 per team ideal)
-    const maxByesAvailableForSetters = byesNeeded - (forcedByePlayer && forcedByePlayer.gender === 'female' && forcedByePlayer.is_setter ? 1 : 0);
+    const maxByesAvailableForSetters = byesNeeded - pinnedThisRound.length;
 
-    // Calculate desired setter byes: prioritize team fit over optimal distribution
-    const desiredSetterByes = Math.max(minSetterByesForTeamFit, optimalFemaleSetterByes);
+    // Calculate desired setter byes: prioritize team fit over optimal distribution.
+    // Pinned setters already count toward the even spread.
+    const desiredSetterByes = Math.max(minSetterByesForTeamFit, optimalFemaleSetterByes - pinnedFemaleSetters.length);
 
     // Clamp to constraints: can't exceed available setters or total byes
     let femaleSetterByeSlotsThisRound = Math.min(
@@ -1458,12 +1574,23 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
       })
       .slice(0, femaleSetterByeSlotsThisRound);
 
-    // Add forced bye player if they are a female setter
-    if (forcedByePlayer && forcedByePlayer.gender === 'female' && forcedByePlayer.is_setter) {
-      femaleSettersGoingOnBye.push(forcedByePlayer);
-    }
-    
+    femaleSettersGoingOnBye.push(...pinnedFemaleSetters);
+
     const femaleSettersPlaying = femaleSetters.filter(fs => !femaleSettersGoingOnBye.includes(fs));
+
+    // The pins win over the one-setter-per-team spread, but the director
+    // should hear about it when they cost a team its setter.
+    // Without pins, min(teams, setters - their even share of byes) would play.
+    const settersPlayingWithoutPins = Math.min(estimatedTeamsThisRound, totalFemaleSetters - optimalFemaleSetterByes);
+    if (pinnedFemaleSetters.length > 0 &&
+        femaleSettersPlaying.length < estimatedTeamsThisRound &&
+        femaleSettersPlaying.length < settersPlayingWithoutPins) {
+      byeWarnings.push(
+        `Round ${roundIndex + 1}: with ${pinnedFemaleSetters.map(p => p.name).join(' and ')} on bye, ` +
+        `only ${femaleSettersPlaying.length} female setter(s) are left for ${estimatedTeamsThisRound} teams, ` +
+        `so a team may play without a setter.`
+      );
+    }
     
     console.log(`  Female setters playing (${femaleSettersPlaying.length}): ${femaleSettersPlaying.map(p => p.name).join(', ')}`);
     console.log(`  Female setters on bye (${femaleSettersGoingOnBye.length}): ${femaleSettersGoingOnBye.map(p => p.name).join(', ')}`);
@@ -1507,6 +1634,23 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
     const malesNeededForTeams = estimatedTeams * minMalesPerTeam;
     const maxMalesOnBye = Math.max(minMalesOnByeThisRound, totalMales - malesNeededForTeams);
 
+    // Pinned men sit out regardless of the cap, which can leave a team short
+    // of men this round. Honoured anyway, since they won't be there to play.
+    // The second test catches rosters so short of men that the cap is already
+    // relaxed: pins that take out more men than the round had to lose still
+    // leave extra teams with none.
+    const pinnedMaleCount = pinnedOthers.filter(p => p.gender === 'male').length;
+    const menLeft = totalMales - pinnedMaleCount;
+    const menWanted = estimatedTeams * Math.max(1, minMalesPerTeam);
+    if (pinnedMaleCount > maxMalesOnBye ||
+        (pinnedMaleCount > minMalesOnByeThisRound && menLeft < menWanted)) {
+      byeWarnings.push(
+        `Round ${roundIndex + 1}: with ${pinnedMaleCount} men on bye by your choice, only ${menLeft} ` +
+        `are left for ${estimatedTeams} teams, so ` +
+        (minMalesPerTeam > 1 ? `some teams may have fewer than ${minMalesPerTeam} men.` : `some teams may have no men.`)
+      );
+    }
+
     let targetMalesOnBye = Math.round(otherByesNeeded * otherMalePercent);
     // Cap male byes to ensure enough males remain for team composition
     if (targetMalesOnBye > maxMalesOnBye) {
@@ -1533,9 +1677,10 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
       const roundsRemaining = totalRounds - roundIndex;
 
       // PRIMARY: Can afford bye check - player MUST be able to skip this round
-      // If a player needs X matches and there are Y rounds left, they can afford bye if X < Y
-      const aCanAffordBye = aMatchesNeeded < roundsRemaining;
-      const bCanAffordBye = bMatchesNeeded < roundsRemaining;
+      // If a player needs X matches and there are Y rounds left, they can afford bye if X < Y.
+      // A round reserved for a later pinned bye doesn't count as one they can play.
+      const aCanAffordBye = aMatchesNeeded < roundsRemaining - futureByeReserved(a, roundIndex);
+      const bCanAffordBye = bMatchesNeeded < roundsRemaining - futureByeReserved(b, roundIndex);
 
       if (aCanAffordBye !== bCanAffordBye) {
         // Prioritize players who CAN afford bye over those who CANNOT
@@ -1569,39 +1714,22 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
       return Math.random() - 0.5;
     };
 
-    // Filter out the forced bye player from selection (if they're not a female setter)
-    const isForcedPlayerOther = forcedByePlayer && !(forcedByePlayer.gender === 'female' && forcedByePlayer.is_setter);
-    const malesSorted = otherPlayers.filter(p => {
-      if (isForcedPlayerOther && p.id === forcedByePlayer.id) return false;
-      return p.gender === 'male';
-    }).sort(sortByPriority);
-    const femalesSorted = otherPlayers.filter(p => {
-      if (isForcedPlayerOther && p.id === forcedByePlayer.id) return false;
-      return p.gender === 'female';
-    }).sort(sortByPriority);
+    // Pinned players are already going, so the balancing picks around them
+    const malesSorted = otherPlayers.filter(p => !pinnedIds.has(p.id) && p.gender === 'male').sort(sortByPriority);
+    const femalesSorted = otherPlayers.filter(p => !pinnedIds.has(p.id) && p.gender === 'female').sort(sortByPriority);
 
-    // Adjust target counts if we have a forced bye player who is not a female setter
-    let adjustedTargetMales = targetMalesOnBye;
-    let adjustedTargetFemales = targetFemalesOnBye;
-    if (isForcedPlayerOther) {
-      if (forcedByePlayer.gender === 'male') {
-        adjustedTargetMales = Math.max(0, targetMalesOnBye - 1);
-      } else {
-        adjustedTargetFemales = Math.max(0, targetFemalesOnBye - 1);
-      }
-    }
+    // Pinned players count toward the gender targets. If more men are pinned
+    // than the target allows, the women's share shrinks to keep the total right.
+    const adjustedTargetMales = Math.max(0, targetMalesOnBye - pinnedMaleCount);
+    const adjustedTargetFemales = Math.max(0, otherByesNeeded - pinnedOthers.length - adjustedTargetMales);
 
     // Select from each gender to maintain ratio
     const selectedMales = malesSorted.slice(0, Math.min(adjustedTargetMales, malesSorted.length));
     const selectedFemales = femalesSorted.slice(0, Math.min(adjustedTargetFemales, femalesSorted.length));
 
-    let otherPlayersOnBye = [...selectedMales, ...selectedFemales];
+    // Pinned players first, so the safety trim below can never drop one
+    let otherPlayersOnBye = [...pinnedOthers, ...selectedMales, ...selectedFemales];
 
-    // Add the forced bye player if they're not a female setter
-    if (isForcedPlayerOther) {
-      otherPlayersOnBye.push(forcedByePlayer);
-    }
-    
     // If we're short, fill from the remaining pool
     if (otherPlayersOnBye.length < otherByesNeeded) {
       const remaining = otherPlayers.filter(p => 
@@ -1702,7 +1830,7 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
     console.error(`Assignment errors:`);
     errors.forEach(error => console.error(`  ${error}`));
     
-    if (tryFixAssignments(playerRoundAssignments, flexibleRounds, matchesPerPlayer, players, courtsUsed)) {
+    if (tryFixAssignments(playerRoundAssignments, flexibleRounds, matchesPerPlayer, players, courtsUsed, pinnedRoundById)) {
       console.log(`✅ Assignment fixed through redistribution`);
     } else {
       throw new Error(`Cannot create valid bye schedule: ${errors.length} players have incorrect match counts`);
@@ -1816,7 +1944,7 @@ function generateFlexibleByeSchedule(players, flexibleRounds, finalByePlayerName
 // Helper functions (should already exist in teamGenerator.js)
 // Included here for completeness
 
-function tryFixAssignments(playerRoundAssignments, flexibleRounds, matchesPerPlayer, players, courtsUsed = 3) {
+function tryFixAssignments(playerRoundAssignments, flexibleRounds, matchesPerPlayer, players, courtsUsed = 3, pinnedRoundById = new Map()) {
   console.log(`\nAttempting to fix assignment imbalances...`);
 
   const overAssigned = [];
@@ -1851,7 +1979,9 @@ function tryFixAssignments(playerRoundAssignments, flexibleRounds, matchesPerPla
     let swapRound = -1;
     
     for (const roundIndex of overPlayer.assignment.roundsPlaying) {
-      if (underPlayer.assignment.roundsOnBye.includes(roundIndex)) {
+      // Never pull a player off a bye the director pinned them to
+      if (underPlayer.assignment.roundsOnBye.includes(roundIndex) &&
+          pinnedRoundById.get(underPlayer.player.id) !== roundIndex) {
         swapRound = roundIndex;
         break;
       }
@@ -4967,6 +5097,8 @@ function createSpecial37PlayerMatches(teams) {
 
 module.exports = { 
   generateAllRounds, 
+  calculateOptimalStructure,
+  resolveByePins,
   generateTeams, 
   generateTeamsForRound, 
   balancePlayerMatches,

@@ -15,6 +15,7 @@
 
 const {
   generateAllRounds,
+  calculateOptimalStructure,
   resetSpecial37PlayerTracking,
   resetTeammateTracking,
   initializeTeammateTracking
@@ -88,6 +89,8 @@ Options:
   --random-ratio       Instead of sweeping every gender ratio, give each run a
                        random male share between 33% and 67%
   --runs <n>           Number of runs with --random-ratio (default: 20)
+  --bye-pins           Run the chosen-bye-round scenarios instead (uses --runs,
+                       default 20 per scenario)
   --help, -h           Show this help message
 
 Examples:
@@ -495,12 +498,166 @@ function runMultipleConfigurations() {
   console.log('');
 }
 
+// ---------------------------------------------------------------------------
+// Chosen bye rounds (players.preferred_bye_round)
+//
+// Each scenario builds a roster, pins some players to bye rounds, generates,
+// and checks that every honoured pin sat out its round, that everyone still
+// played exactly matchesPerPlayer, and that the expected warnings came back.
+// ---------------------------------------------------------------------------
+
+function quietly(fn) {
+  const suppressor = suppressConsoleLogs();
+  try {
+    return fn();
+  } finally {
+    suppressor.restore();
+  }
+}
+
+function byeSlotsFor(playerCount, settings) {
+  const structure = quietly(() => calculateOptimalStructure(playerCount, settings));
+  return structure.flexibleRounds.map(r => playerCount - r.playersPlaying);
+}
+
+function onByeInRound(result, playerId, roundIndex) {
+  const round = result.rounds[roundIndex];
+  return round.matches.every(m =>
+    !m.team1.players.some(p => p.id === playerId) &&
+    !m.team2.players.some(p => p.id === playerId)
+  );
+}
+
+const byePinScenarios = [
+  {
+    name: '45 players: one pin in every round',
+    players: 45, males: 20,
+    settings: { courtsAvailable: 3, minPlayersPerTeam: 5, matchesPerPlayer: 4 },
+    pin: (players, slots) => slots.map((_, i) => ({ player: players[i * 3], round: i + 1 })),
+    expectHonoured: pins => pins.length,
+    expectWarning: null
+  },
+  {
+    name: '45 players: round 1 over-subscribed by 2',
+    players: 45, males: 20,
+    settings: { courtsAvailable: 3, minPlayersPerTeam: 5, matchesPerPlayer: 4 },
+    pin: (players, slots) => players.slice(0, slots[0] + 2).map(p => ({ player: p, round: 1 })),
+    expectHonoured: (pins, slots) => slots[0],
+    expectWarning: /bye spot\(s\) and they were taken/
+  },
+  {
+    name: '45 players: pin past the last round is ignored',
+    players: 45, males: 20,
+    settings: { courtsAvailable: 3, minPlayersPerTeam: 5, matchesPerPlayer: 4 },
+    pin: (players, slots) => [{ player: players[0], round: slots.length + 2 }, { player: players[1], round: 2 }],
+    expectHonoured: () => 1,
+    expectWarning: /past the last round/
+  },
+  {
+    name: '37 players: no byes, pins ignored',
+    players: 37, males: 17,
+    settings: { courtsAvailable: 3, minPlayersPerTeam: 5, matchesPerPlayer: 4 },
+    pin: players => [{ player: players[0], round: 1 }],
+    expectHonoured: () => 0,
+    expectWarning: /no byes/
+  },
+  {
+    name: '40 players: two female setters pinned to round 1',
+    players: 40, males: 18, femaleSettersOnly: true,
+    settings: { courtsAvailable: 3, minPlayersPerTeam: 5, matchesPerPlayer: 4 },
+    pin: players => players.filter(p => p.gender === 'female' && p.is_setter).slice(0, 2).map(p => ({ player: p, round: 1 })),
+    expectHonoured: pins => pins.length,
+    expectWarning: null
+  },
+  {
+    name: '45 players, 7 men: three men pinned to round 2',
+    players: 45, males: 7,
+    settings: { courtsAvailable: 3, minPlayersPerTeam: 5, matchesPerPlayer: 4 },
+    pin: players => players.filter(p => p.gender === 'male').slice(0, 3).map(p => ({ player: p, round: 2 })),
+    expectHonoured: pins => pins.length,
+    expectWarning: /men on bye by your choice/
+  },
+  {
+    name: '45 players: late arrival (round 1) plus legacy final-round bye',
+    players: 45, males: 20,
+    settings: { courtsAvailable: 3, minPlayersPerTeam: 5, matchesPerPlayer: 4 },
+    pin: players => [{ player: players[5], round: 1 }],
+    finalByeIndex: 10,
+    expectHonoured: pins => pins.length + 1,
+    expectWarning: null
+  }
+];
+
+function runByePinScenarios(runs = 20) {
+  console.log('Chosen bye round scenarios\n');
+  let failures = 0;
+
+  byePinScenarios.forEach(scenario => {
+    let passed = 0;
+    const problems = new Set();
+    const seenWarnings = new Set();
+
+    for (let run = 0; run < runs; run++) {
+      const players = generatePlayers(scenario.players, scenario.males, { femaleSettersOnly: scenario.femaleSettersOnly });
+      const slots = byeSlotsFor(players.length, scenario.settings);
+      const requested = scenario.pin(players, slots);
+      requested.forEach(({ player, round }) => { player.preferred_bye_round = round; });
+
+      const settings = { ...scenario.settings };
+      const finalByePlayer = scenario.finalByeIndex != null ? players[scenario.finalByeIndex] : null;
+      if (finalByePlayer) settings.finalByePlayerName = finalByePlayer.name;
+
+      let result;
+      try {
+        resetSpecial37PlayerTracking();
+        resetTeammateTracking();
+        result = quietly(() => generateAllRounds(players, settings));
+      } catch (error) {
+        problems.add(`threw: ${error.message}`);
+        continue;
+      }
+
+      const runProblems = [];
+      const validation = validateTournament(players, result, settings);
+      validation.errors.forEach(e => runProblems.push(e));
+
+      const wanted = [...requested];
+      if (finalByePlayer) wanted.push({ player: finalByePlayer, round: result.rounds.length });
+      const honoured = wanted.filter(({ player, round }) =>
+        round >= 1 && round <= result.rounds.length && onByeInRound(result, player.id, round - 1)
+      ).length;
+      const expected = scenario.expectHonoured(requested, slots);
+      if (honoured !== expected) runProblems.push(`honoured ${honoured} pin(s), expected ${expected}`);
+
+      const warnings = result.byeWarnings || [];
+      warnings.forEach(w => seenWarnings.add(w.replace(/\b(Male|Female)\d+\b/g, '<name>')));
+      if (scenario.expectWarning && !warnings.some(w => scenario.expectWarning.test(w))) {
+        runProblems.push(`missing warning ${scenario.expectWarning}`);
+      }
+
+      if (runProblems.length === 0) passed++;
+      else runProblems.forEach(p => problems.add(p));
+    }
+
+    const ok = passed === runs;
+    if (!ok) failures++;
+    console.log(`${ok ? '✅' : '❌'} ${scenario.name}: ${passed}/${runs}`);
+    problems.forEach(p => console.log(`     ${p}`));
+    seenWarnings.forEach(w => console.log(`     warning seen: ${w}`));
+  });
+
+  console.log(failures === 0 ? '\nAll scenarios passed' : `\n${failures} scenario(s) failed`);
+  if (failures > 0) process.exitCode = 1;
+}
+
 // Main execution
 if (require.main === module) {
   const config = parseArgs();
 
   // Check if user wants to run multiple configurations
-  if (process.argv.includes('--multi')) {
+  if (process.argv.includes('--bye-pins')) {
+    runByePinScenarios(config.runs);
+  } else if (process.argv.includes('--multi')) {
     runMultipleConfigurations();
   } else {
     runTestSuite(config);

@@ -187,6 +187,28 @@ async function runMigrations() {
       }
     }
 
+    // Check for the chosen bye round
+    if (await checkTableExists('players')) {
+      const preferredByeExists = await checkColumnExists('players', 'preferred_bye_round');
+
+      if (!preferredByeExists) {
+        console.log('Adding chosen bye round support to existing database...');
+
+        await pool.query(`
+          ALTER TABLE players
+          ADD COLUMN preferred_bye_round INTEGER
+        `);
+        console.log('✓ Added preferred_bye_round column');
+
+        await pool.query(`
+          COMMENT ON COLUMN players.preferred_bye_round IS 'Round the director wants this player to sit out (late arrival, mid-event errand). NULL means automatic. Dropped with a warning at start when the round does not exist or has no bye slot left.'
+        `);
+        console.log('✓ Added column comment');
+      } else {
+        console.log('✓ Chosen bye round support already exists');
+      }
+    }
+
     // Check for the password change timestamp
     const usersExists = await checkTableExists('users');
     if (usersExists) {
